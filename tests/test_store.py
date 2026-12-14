@@ -71,6 +71,15 @@ class StoreTests(unittest.TestCase):
         }
         self.assertNotIn("idx_messages_inbox", indexes)
         self.assertIn("idx_messages_inbox_cursor", indexes)
+        self.assertIn("idx_messages_unread_recipient", indexes)
+
+    def test_initialize_creates_hot_path_task_indexes(self):
+        indexes = {
+            row["name"] for row in self.store._db.execute("PRAGMA index_list(tasks)")
+        }
+        self.assertIn("idx_tasks_unassigned_open_priority", indexes)
+        self.assertIn("idx_tasks_pending_approval_priority", indexes)
+        self.assertIn("idx_tasks_expired_lease", indexes)
 
     def test_bulk_acknowledgement_is_atomic_and_idempotent(self):
         first = self.store.send("hermes-1", "spark-1", "First")
@@ -290,6 +299,30 @@ class StoreTests(unittest.TestCase):
         children = [task for task in tasks if task["goal"].startswith("Child")]
         self.assertTrue(all(task["depends_on"] == [parent["task_id"]] for task in children))
         self.assertTrue(all(task["blocked_by"] == [parent["task_id"]] for task in children))
+
+    def test_operator_task_lists_batch_dependency_loading(self):
+        parent = self.store.create_task("hermes-1", "Parent")
+        self.store.create_task("hermes-1", "Child one", depends_on=[parent["task_id"]])
+        self.store.create_task("hermes-1", "Child two", depends_on=[parent["task_id"]])
+        pending = self.store.create_task(
+            "hermes-1", "Needs approval", assigned_to="spark-1", requires_approval=True
+        )
+
+        statements = []
+        self.store._db.set_trace_callback(statements.append)
+        try:
+            tasks = self.store.operator_list_tasks("hermes-1")
+            pending_tasks = self.store.operator_list_pending_approvals("hermes-1")
+        finally:
+            self.store._db.set_trace_callback(None)
+
+        dependency_queries = [
+            statement for statement in statements
+            if "from task_dependencies d" in statement.casefold()
+        ]
+        self.assertEqual(len(tasks), 4)
+        self.assertEqual([task["task_id"] for task in pending_tasks], [pending["task_id"]])
+        self.assertEqual(len(dependency_queries), 2)
 
     def test_task_messages_are_linked_and_access_checked(self):
         task = self.store.create_task(

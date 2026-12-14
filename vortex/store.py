@@ -101,6 +101,9 @@ class VortexStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_messages_inbox_cursor
                     ON messages(recipient_id, acked_at, created_at, message_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_unread_recipient
+                    ON messages(recipient_id, created_at, message_id)
+                    WHERE acked_at IS NULL;
                 CREATE INDEX IF NOT EXISTS idx_messages_thread
                     ON messages(thread_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_messages_reply_to
@@ -166,6 +169,27 @@ class VortexStore:
                 )
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_approval ON tasks(approval_state, created_at)"
+            )
+            self._db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_unassigned_open_priority
+                ON tasks(priority, created_at, task_id)
+                WHERE status='open' AND assigned_to IS NULL
+                """
+            )
+            self._db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_pending_approval_priority
+                ON tasks(priority, created_at, task_id)
+                WHERE approval_state='pending' AND status='open'
+                """
+            )
+            self._db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_expired_lease
+                ON tasks(status, lease_expires_at)
+                WHERE status='in_progress'
+                """
             )
             for agent_id, display_name in self._agents.items():
                 platform = _platform_for(agent_id)
@@ -897,7 +921,7 @@ class VortexStore:
             if assigned_to is not None and self._get_agent(self._db, assigned_to) is None:
                 raise ValueError("Unknown assignee identity")
             rows = self._db.execute(query, args).fetchall()
-            return [self._task_view(row) for row in rows]
+            return self._task_views(rows)
 
     def operator_get_task(self, operator_id: str, task_id: str) -> dict[str, Any]:
         """Any task plus its full lifecycle history."""
@@ -993,7 +1017,7 @@ class VortexStore:
                 """,
                 (limit,),
             ).fetchall()
-            return [self._task_view(row) for row in rows]
+            return self._task_views(rows)
 
     def _decide_approval(
         self, operator_id: str, task_id: str, approve: bool, note: str
